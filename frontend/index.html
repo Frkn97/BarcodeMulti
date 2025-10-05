@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <title>Çoklu Barkod Tarayıcı (Code-128 · 13 hane)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ÜST BAR -->
+  <header class="app-header">
+    <div class="title">Çoklu Barkod</div>
+    <div class="camera-controls">
+      <select id="cameraSelect" class="select"></select>
+      <button id="flashBtn" class="btn">Flaş</button>
+    </div>
+  </header>
+
+  <!-- ORTADA SABİT ORANLI SAHA -->
+  <main class="camera-root">
+    <div class="stage">
+      <!-- Quagga video & canvas hedefi: sabit 16:9 -->
+      <div id="videoContainer" class="video-container">
+        <!-- Kartlar videonun tam üst katmanında -->
+        <div id="overlayCards" class="overlay-cards"></div>
+
+        <!-- Sol-alt: anlık görülen barkod sayısı -->
+        <div id="liveCount" class="live-count">0</div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ALT BAR -->
+  <footer class="app-footer">
+    <div id="status" class="status">Kamera başlatılıyor…</div>
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2/dist/quagga.min.js"></script>
+  <script>
+    // ========== REFERANSLAR ==========
+    const statusDiv      = document.getElementById('status');
+    const cameraSelect   = document.getElementById('cameraSelect');
+    const videoContainer = document.getElementById('videoContainer');
+    const overlayCards   = document.getElementById('overlayCards');
+    const flashBtn       = document.getElementById('flashBtn');
+    const liveCountEl    = document.getElementById('liveCount');
+
+    // ========== DURUM / CACHE ==========
+    const dbCache   = new Map(); // code -> ürün bilgisi (null = bulunamadı)
+    const lastShown = new Map(); // code -> son gösterim zamanı (ms)
+    const state     = new Map(); // code -> 'green' | 'yellow' | 'red'
+    const timers    = new Map(); // code -> timeoutId
+
+    const CARD_TTL        = 3500; // kart ekranda kalma süresi
+    const REPEAT_COOLDOWN = 2000; // aynı barkod sarı gösterim aralığı
+
+    // Öncelik: green > yellow > red (downgrade yok)
+    const rank = { green: 3, yellow: 2, red: 1 };
+    const betterColor = (oldC, newC) => !oldC ? newC : (rank[newC] >= rank[oldC] ? newC : oldC);
+
+    // ========== YARDIMCILAR ==========
+    function setStatus(msg, tone='info'){ statusDiv.textContent = msg; statusDiv.className = `status ${tone}`; }
+
+    function meanErrorOf(item){
+      const arr = item?.codeResult?.decodedCodes || [];
+      const errs = arr.map(x => x.error).filter(e => typeof e === 'number');
+      if (!errs.length) return 1;
+      return errs.reduce((a,b)=>a+b,0) / errs.length;
+    }
+
+    // --- Yerleşim & çakışma önleme (videoContainer referans alınır) ---
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const rectsIntersect = (a,b)=>!(b.x>=a.x+a.w||b.x+b.w<=a.x||b.y>=a.y+a.h||b.y+b.h<=a.y);
+    function getOccupiedRects(container, ignoreEl){
+      const cont = container.getBoundingClientRect();
+      return Array.from(container.querySelectorAll('.mini-card'))
+        .filter(n => n !== ignoreEl)
+        .map(n => {
+          const r = n.getBoundingClientRect();
+          return { x: r.left - cont.left, y: r.top - cont.top, w: r.width, h: r.height };
+        });
+    }
+    function clampRect(rect, contW, contH){
+      return { x: clamp(rect.x,0,Math.max(0,contW-rect.w)),
+               y: clamp(rect.y,0,Math.max(0,contH-rect.h)), w: rect.w, h: rect.h };
+    }
+    function placeCardNear(el, anchor, container){
+      const contW = container.clientWidth, contH = container.clientHeight;
+      el.style.left = '0px'; el.style.top = '0px'; el.style.visibility = 'hidden';
+      const w = el.offsetWidth || 160, h = el.offsetHeight || 64;
+      const occupied = getOccupiedRects(container, el);
+
+      const dirs = [[0,-1],[0,1],[1,0],[-1,0],[1,-1],[-1,-1],[1,1],[-1,1]];
+      const radii = [0,12,24,36,48,64,80,96,112];
+      for (const r of radii){
+        for (const [dx,dy] of dirs){
+          const cand = { x: anchor[0] + dx*r, y: anchor[1] + dy*r - h - 8, w, h };
+          const rect = clampRect(cand, contW, contH);
+          if (!occupied.some(o => rectsIntersect(o, rect))){
+            el.style.left = `${Math.round(rect.x)}px`;
+            el.style.top  = `${Math.round(rect.y)}px`;
+            el.style.visibility = 'visible';
+            return;
+          }
+        }
+      }
+      // Son çare: sağ "rail"
+      const railX = contW - w - 12;
+      let y = 12, step = h + 8;
+      for (let i=0; i<Math.floor((contH-24)/step); i++){
+        const rect = { x: railX, y, w, h };
+        if (!occupied.some(o => rectsIntersect(o, rect))){
+          el.style.left = `${railX}px`;
+          el.style.top  = `${y}px`;
+          el.style.visibility = 'visible';
+          return;
+        }
+        y += step;
+      }
+      // Sol-alt
+      el.style.left = `12px`;
+      el.style.top  = `${contH - h - 12}px`;
+      el.style.visibility = 'visible';
+    }
+
+    // ========== KART İŞLEMLERİ ==========
+    function upsertMiniCard(box, barcode, info, desiredColor) {
+      const id = `card-${barcode}`;
+      let el = overlayCards.querySelector('#'+CSS.escape(id));
+
+      // Öncelik kilidi
+      const prev  = state.get(barcode);
+      const color = betterColor(prev, desiredColor);
+      state.set(barcode, color);
+
+      if (!el) {
+        el = document.createElement('div');
+        el.id = id;
+        el.className = 'mini-card';
+        overlayCards.appendChild(el);
+      }
+
+      // Renk sınıfı
+      el.classList.remove('green','yellow','red');
+      el.classList.add(color);
+
+      // İçerik:
+      // - yellow: sadece "Daha önce okutuldu"
+      // - green: ürün adı + durum + konum
+      // - red  : "Ürün bulunamadı"
+      let body = '';
+      if (color === 'yellow') {
+        body = `<div class="name muted">Daha önce okutuldu</div>`;
+      } else if (info) {
+        body = `<div class="name">${info.product_name}</div>
+                <div class="meta">${info.status} · ${info.location || ''}</div>`;
+      } else {
+        body = `<div class="name muted">Ürün bulunamadı</div>`;
+      }
+      el.innerHTML = `<div class="code">${barcode}</div>${body}`;
+
+      // Pozisyonu (her tespitte) kutuya göre güncelle
+      const [bx, by] = box?.[0] || [20, 20];
+      placeCardNear(el, [bx, by], videoContainer);
+
+      // TTL reset (çıkışlar için emniyet)
+      const oldTimer = timers.get(barcode);
+      if (oldTimer) clearTimeout(oldTimer);
+      timers.set(barcode, setTimeout(() => {
+        const t = timers.get(barcode);
+        if (t) clearTimeout(t);
+        timers.delete(barcode);
+        state.delete(barcode);
+        const node = overlayCards.querySelector('#'+CSS.escape(id));
+        if (node) node.remove();
+      }, CARD_TTL));
+    }
+
+    // Ekranda yalnızca o anda görünen barkodların kartları kalsın
+    function syncCardsWithVisible(visibleSet){
+      const nodes = Array.from(overlayCards.querySelectorAll('.mini-card'));
+      for (const n of nodes){
+        const id = n.id || '';
+        const code = id.startsWith('card-') ? id.slice(5) : null;
+        if (code && !visibleSet.has(code)) {
+          const t = timers.get(code); if (t) clearTimeout(t);
+          timers.delete(code); state.delete(code);
+          n.remove();
+        }
+      }
+    }
+
+    // ========== FLAŞ ==========
+    let currentTrack;
+    async function setTorch(on){
+      try{
+        if (!currentTrack) return;
+        await currentTrack.applyConstraints({ advanced: [{ torch: !!on }] });
+        flashBtn.classList.toggle('active', !!on);
+      }catch{}
+    }
+    let torchOn=false;
+    flashBtn.addEventListener('click', async ()=>{
+      torchOn = !torchOn;
+      await setTorch(torchOn);
+    });
+
+    // ========== KAMERA LİSTESİ ==========
+    async function listCams(){
+      const devices = (await navigator.mediaDevices.enumerateDevices())
+        .filter(d => d.kind === 'videoinput');
+      cameraSelect.innerHTML = '';
+      devices.forEach(d => {
+        const o = document.createElement('option');
+        o.value = d.deviceId; o.text = d.label || 'Kamera';
+        cameraSelect.appendChild(o);
+      });
+      return devices;
+    }
+
+    // ========== QUAGGA ==========
+    async function startQuagga(deviceId){
+      if (Quagga.initialized) Quagga.stop();
+      setStatus('Okumaya hazırlanıyor…','info');
+
+      Quagga.init({
+        inputStream : {
+          name : "Live",
+          type : "LiveStream",
+          target: videoContainer,              // sabit 16:9 kaba yerleştirilir
+          constraints: {
+            deviceId: deviceId ? { exact: deviceId } : undefined,
+            facingMode: "environment",
+            width:  { ideal: 1920 },
+            height: { ideal: 1080 },
+            focusMode: "continuous"
+          },
+          // Merkez ROI (gürültüyü azaltır)
+          area: { top: "15%", right: "10%", left: "10%", bottom: "20%" }
+        },
+        locator: { patchSize: "large", halfSample: false },
+        frequency: 8,
+        decoder : { readers: ["code_128_reader"], multiple: true },
+        locate: true
+      }, err => {
+        if (err){ setStatus('Başlatılamadı: '+err, 'error'); return; }
+        Quagga.initialized = true;
+        Quagga.start();
+
+        try {
+          const stream = Quagga.CameraAccess.getActiveStream();
+          currentTrack = stream ? stream.getVideoTracks()[0] : null;
+        } catch {}
+
+        setStatus('Kamera aktif, barkod bekleniyor','ok');
+      });
+
+      // TESPİT
+      Quagga.offDetected();
+      Quagga.onDetected(async payload => {
+        const items = Array.isArray(payload) ? payload : [payload];
+
+        // 1) Kalite filtresi + CODE-128 yalnızca 13 hane
+        const candidates = items.map(it => {
+          const raw  = it?.codeResult?.code;
+          const box  = it?.box;
+          const mErr = meanErrorOf(it);
+          if (!raw || !box) return null;
+          if (mErr > 0.12) return null;               // kalite eşiği
+          const code = String(raw).trim();
+          if (!/^\d{13}$/.test(code)) return null;    // <<< SADECE 13 HANE
+          return { code, box };
+        }).filter(Boolean);
+
+        // Akımda görülen unique kodlar
+        const visibleSet = new Set(candidates.map(c => c.code));
+        liveCountEl.textContent = String(visibleSet.size);  // sol-alt sayaç
+        syncCardsWithVisible(visibleSet);                   // fazlayı kaldır
+
+        if (!candidates.length) return;
+
+        // 2) Cache'e göre ayır: bilinen (yellow) vs bilinmeyen (batch)
+        const toQuery = [];
+        const pending = {}; // code -> box
+        const now = Date.now();
+
+        for (const {code, box} of candidates) {
+          if (dbCache.has(code)) {
+            // Tekrar okuma → sadece "Daha önce okutuldu" (yellow)
+            const last = lastShown.get(code) || 0;
+            if (now - last >= REPEAT_COOLDOWN) {
+              upsertMiniCard(box, code, /*info*/ null, 'yellow');
+              lastShown.set(code, now);
+            } else {
+              // Cooldown içinde ise sadece pozisyonu tazele
+              const el = overlayCards.querySelector('#'+CSS.escape('card-'+code));
+              if (el) placeCardNear(el, box?.[0] || [20,20], videoContainer);
+            }
+          } else {
+            if (!toQuery.includes(code)) {
+              toQuery.push(code);
+              pending[code] = box;
+            }
+          }
+        }
+
+        if (!toQuery.length) return;
+
+        // 3) Batch DB sorgusu
+        try {
+          const resp = await fetch('/get-product-status-batch', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ barcodes: toQuery })
+          });
+          const map = await resp.json(); // barcode -> info
+
+          for (const code of toQuery) {
+            const info  = map[code] || null;
+            dbCache.set(code, info);
+            const color = info ? 'green' : 'red';     // green kilit, red ilk kez
+            upsertMiniCard(pending[code], code, info, color);
+            lastShown.set(code, Date.now());
+          }
+          setStatus(`✓ ${toQuery.length} barkod`, 'ok');
+        } catch {
+          setStatus('API hatası', 'error');
+        }
+      });
+    }
+
+    // ========== BAŞLAT ==========
+    (async () => {
+      try { await navigator.mediaDevices.getUserMedia({ video: true }); } catch {}
+      const devs = await listCams();
+      const preferred = devs.find(d => /back|arka/i.test(d.label)) || devs[0];
+      cameraSelect.value = preferred?.deviceId || '';
+      startQuagga(cameraSelect.value);
+    })();
+
+    cameraSelect.addEventListener('change', () => startQuagga(cameraSelect.value));
+  </script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+#Çoklu barkod tarayıcı Quagga2 ile 
